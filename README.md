@@ -5,6 +5,7 @@ Visual factory and power planner for Satisfactory 1.2.
 ## Ways to Run
 
 - **Website**: Use the hosted web app at `https://satisplanner.markmartinez.ca`.
+- **Prebuilt Downloads**: Grab the latest standalone executables and desktop installers from [GitHub Releases](https://github.com/RakkenTi/Satisplanner/releases/latest).
 - **Standalone Executable (`standalone/`)**: Single self-contained Go binary (about 7 to 8 MB, no external runtime) for Linux, Windows, and macOS. It serves the embedded app locally, opens your browser (or a chromeless window with `--app`), and saves `plan.json` to your OS config directory.
 - **Native Desktop App (`src-tauri/`)**: Lightweight Tauri v2 window powered by the OS native WebView (no bundled Chromium), with local `plan.json` persistence and native Save File dialogs for JSON blueprint exports.
 

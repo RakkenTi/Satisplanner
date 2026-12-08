@@ -1,10 +1,23 @@
 name: Build Executables
 
 on:
-  workflow_dispatch:
   push:
+    branches:
+      - main
     tags:
       - 'v*'
+    paths-ignore:
+      - 'README.md'
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Release tag override (defaults to v<package.json version>)'
+        required: false
+        type: string
+
+concurrency:
+  group: build-executables-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
 
 jobs:
   standalone:
@@ -145,24 +158,64 @@ jobs:
           if-no-files-found: error
 
   release:
-    if: startsWith(github.ref, 'refs/tags/v')
     needs: [standalone, desktop]
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
       - name: Download all artifacts
         uses: actions/download-artifact@v4
         with:
           path: artifacts
 
-      - name: Publish GitHub Release
+      - name: Publish or update GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
+          INPUT_TAG: ${{ inputs.release_tag }}
         run: |
-          TAG="${GITHUB_REF_NAME}"
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            TAG="${GITHUB_REF_NAME}"
+          elif [ -n "${INPUT_TAG}" ]; then
+            TAG="${INPUT_TAG}"
+          else
+            VERSION="$(node -p "require('./package.json').version")"
+            TAG="v${VERSION}"
+          fi
+
           mapfile -t FILES < <(find artifacts -type f | sort)
-          gh release create "$TAG" "${FILES[@]}" \
-            --repo "${GITHUB_REPOSITORY}" \
-            --title "Satisplanner $TAG" \
-            --generate-notes
+          echo "Publishing ${#FILES[@]} assets to release ${TAG}:"
+          printf '  %s\n' "${FILES[@]}"
+
+          NOTES=$(cat <<'EOF'
+          ## Downloads
+
+          ### Standalone Executables (single binary, ~7 MB, zero dependencies)
+          Run directly from a terminal or double-click. Serves Satisplanner locally, saves `plan.json` to your OS config directory, and supports `--app` for a chromeless window.
+          - **Windows**: `satisplanner-windows-amd64.exe` / `satisplanner-windows-arm64.exe` (or `.zip`)
+          - **macOS**: `satisplanner-darwin-arm64` (Apple Silicon) / `satisplanner-darwin-amd64` (Intel) (or `.tar.gz`)
+          - **Linux**: `satisplanner-linux-amd64` / `satisplanner-linux-arm64` (or `.tar.gz`)
+
+          ### Native Desktop App (Tauri v2, OS native WebView)
+          - **Windows**: `Satisplanner_*_x64-setup.exe`, `Satisplanner_*_x64_en-US.msi`, or `Satisplanner-desktop-windows-x64-portable.exe`
+          - **macOS**: `Satisplanner_*_aarch64.dmg` (Apple Silicon), `Satisplanner_*_x64.dmg` (Intel), or `.app.tar.gz`
+          - **Linux**: `.deb`, `.rpm`, `.AppImage`, or `Satisplanner-desktop-linux-x64`
+
+          ### Website
+          Also available online at https://satisplanner.markmartinez.ca
+          EOF
+          )
+
+          if gh release view "$TAG" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            gh release upload "$TAG" "${FILES[@]}" --repo "${GITHUB_REPOSITORY}" --clobber
+            gh release edit "$TAG" --repo "${GITHUB_REPOSITORY}" --notes "$NOTES" --latest
+          else
+            gh release create "$TAG" "${FILES[@]}" \
+              --repo "${GITHUB_REPOSITORY}" \
+              --target "${GITHUB_SHA}" \
+              --title "Satisplanner $TAG" \
+              --notes "$NOTES" \
+              --latest
+          fi
