@@ -28,6 +28,14 @@ import type {
   PlanSettings,
   ViewportState,
 } from './engine/types';
+import {
+  buildShareUrl,
+  copyTextToClipboard,
+  exportPlanFile,
+  getRuntimeMode,
+  loadPersistedPlan,
+  persistPlanExternally,
+} from './platform/runtime';
 
 const STORAGE_KEY = 'satisplanner_factory_v1_2';
 const LEGACY_STORAGE_KEY = 'satisplan_factory_v1_2';
@@ -93,6 +101,10 @@ export function App() {
   const [toast, setToast] = useState<string | null>(null);
   const toastTimerRef = useRef<number | null>(null);
   const stageRef = useRef<HTMLDivElement | null>(null);
+  const diskHydratedRef = useRef(getRuntimeMode() === 'web');
+  const userMutatedRef = useRef(false);
+  const latestPlanRef = useRef(plan);
+  latestPlanRef.current = plan;
 
   const showToast = useCallback((msg: string) => {
     setToast(msg);
@@ -105,13 +117,50 @@ export function App() {
     document.documentElement.dataset.theme = plan.settings.theme ?? 'ficsit';
   }, [plan.settings.theme]);
 
-  // Persist to localStorage automatically
+  // Hydrate plan from standalone server or Tauri desktop app data directory on mount
+  useEffect(() => {
+    if (getRuntimeMode() === 'web') return;
+    let cancelled = false;
+
+    void (async () => {
+      const hasShareHash = window.location.hash.startsWith('#plan=');
+      if (!hasShareHash) {
+        const diskPlan = await loadPersistedPlan();
+        if (cancelled) return;
+        if (diskPlan && !userMutatedRef.current) {
+          setPlan(normalizePlan(diskPlan));
+        } else if (!diskPlan && !userMutatedRef.current) {
+          await persistPlanExternally(latestPlanRef.current);
+        }
+      } else if (!userMutatedRef.current) {
+        await persistPlanExternally(latestPlanRef.current);
+      }
+
+      if (cancelled) return;
+      diskHydratedRef.current = true;
+      if (userMutatedRef.current) {
+        await persistPlanExternally(latestPlanRef.current);
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  // Persist to localStorage automatically, and sync to disk in standalone/desktop runtimes
   useEffect(() => {
     try {
       localStorage.setItem(STORAGE_KEY, JSON.stringify(plan));
     } catch {
       // Ignore quota errors
     }
+
+    if (getRuntimeMode() === 'web' || !diskHydratedRef.current) return;
+    const timer = window.setTimeout(() => {
+      void persistPlanExternally(plan);
+    }, 400);
+    return () => window.clearTimeout(timer);
   }, [plan]);
 
   const activeOutpost = useMemo<Outpost>(
@@ -154,6 +203,7 @@ export function App() {
   // Push history helper for undoable state mutations
   const mutatePlan = useCallback(
     (updater: (prev: FactoryPlan) => FactoryPlan, recordHistory = true) => {
+      userMutatedRef.current = true;
       setPlan((prev) => {
         const next = updater(prev);
         if (next === prev) return prev;
@@ -885,16 +935,18 @@ export function App() {
   // --- Export / Import / URL Share ---
 
   const handleExportJSON = useCallback(() => {
-    const blob = new Blob([JSON.stringify(plan, null, 2)], {
-      type: 'application/json',
-    });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `satisplanner-${activeOutpost.name.toLowerCase().replace(/[^a-z0-9]+/g, '-')}.json`;
-    a.click();
-    URL.revokeObjectURL(url);
-    showToast('Exported blueprint JSON');
+    const filename = `satisplanner-${activeOutpost.name.toLowerCase().replace(/[^a-z0-9]+/g, '-')}.json`;
+    const contents = JSON.stringify(plan, null, 2);
+    void (async () => {
+      try {
+        const result = await exportPlanFile(filename, contents);
+        if (result === 'saved') {
+          showToast('Exported blueprint JSON');
+        }
+      } catch {
+        showToast('Could not export JSON file');
+      }
+    })();
   }, [plan, activeOutpost.name, showToast]);
 
   const handleImportJSON = useCallback(
@@ -924,12 +976,18 @@ export function App() {
     try {
       const json = JSON.stringify(plan);
       const encoded = btoa(unescape(encodeURIComponent(json)));
-      const url = `${window.location.origin}${window.location.pathname}#plan=${encoded}`;
-      window.history.replaceState(null, '', `#plan=${encoded}`);
-      if (navigator.clipboard?.writeText) {
-        navigator.clipboard.writeText(url).catch(() => {});
+      const url = buildShareUrl(encoded);
+      if (getRuntimeMode() === 'web') {
+        window.history.replaceState(null, '', `#plan=${encoded}`);
       }
-      showToast('Copied shareable blueprint URL to clipboard');
+      void (async () => {
+        const copied = await copyTextToClipboard(url);
+        showToast(
+          copied
+            ? 'Copied shareable blueprint URL to clipboard'
+            : 'Could not copy URL to clipboard',
+        );
+      })();
     } catch {
       showToast('Blueprint too large for URL. Use Export JSON instead.');
     }

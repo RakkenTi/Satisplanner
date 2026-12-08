@@ -1,0 +1,168 @@
+name: Build Executables
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - 'v*'
+
+jobs:
+  standalone:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.24'
+          cache-dependency-path: standalone/go.mod
+
+      - name: Install npm dependencies
+        run: npm ci
+
+      - name: Lint and unit test frontend
+        run: |
+          npm run lint
+          npm test
+
+      - name: Run standalone Go tests
+        run: npm run standalone:test
+
+      - name: Build cross-platform standalone executables
+        run: npm run standalone:build:all
+
+      - name: Upload standalone artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: satisplanner-standalone
+          path: release/*
+          if-no-files-found: error
+
+  desktop:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux-x64
+            os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            use_target_flag: false
+          - platform: windows-x64
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+            use_target_flag: false
+          - platform: macos-arm64
+            os: macos-latest
+            target: aarch64-apple-darwin
+            use_target_flag: true
+          - platform: macos-x64
+            os: macos-latest
+            target: x86_64-apple-darwin
+            use_target_flag: true
+
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Rust cache
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      - name: Install Linux Tauri system dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev libssl-dev patchelf
+
+      - name: Install npm dependencies
+        run: npm ci
+
+      - name: Run Tauri Rust tests
+        run: npm run desktop:test
+
+      - name: Build Tauri desktop bundles
+        shell: bash
+        env:
+          NO_STRIP: 'true'
+          APPIMAGE_EXTRACT_AND_RUN: '1'
+        run: |
+          if [ "${{ matrix.use_target_flag }}" = "true" ]; then
+            npm run desktop:build -- --target ${{ matrix.target }}
+          else
+            npm run desktop:build
+          fi
+
+      - name: Collect desktop release artifacts
+        shell: bash
+        run: |
+          mkdir -p desktop-dist
+          if [ "${{ matrix.use_target_flag }}" = "true" ]; then
+            TARGET_ROOT="src-tauri/target/${{ matrix.target }}/release"
+          else
+            TARGET_ROOT="src-tauri/target/release"
+          fi
+          if [ -f "$TARGET_ROOT/satisplanner.exe" ]; then
+            cp "$TARGET_ROOT/satisplanner.exe" "desktop-dist/Satisplanner-desktop-${{ matrix.platform }}-portable.exe"
+          elif [ -f "$TARGET_ROOT/satisplanner" ] && [ "${{ matrix.os }}" = "ubuntu-latest" ]; then
+            cp "$TARGET_ROOT/satisplanner" "desktop-dist/Satisplanner-desktop-${{ matrix.platform }}"
+          fi
+          for f in "$TARGET_ROOT"/bundle/deb/*.deb "$TARGET_ROOT"/bundle/rpm/*.rpm "$TARGET_ROOT"/bundle/appimage/*.AppImage "$TARGET_ROOT"/bundle/msi/*.msi "$TARGET_ROOT"/bundle/nsis/*.exe "$TARGET_ROOT"/bundle/dmg/*.dmg; do
+            [ -f "$f" ] && cp "$f" desktop-dist/
+          done
+          if [ -d "$TARGET_ROOT/bundle/macos" ]; then
+            for app in "$TARGET_ROOT"/bundle/macos/*.app; do
+              [ -d "$app" ] && tar -czf "desktop-dist/Satisplanner-desktop-${{ matrix.platform }}.app.tar.gz" -C "$TARGET_ROOT/bundle/macos" "$(basename "$app")"
+            done
+          fi
+          ls -lh desktop-dist/
+
+      - name: Upload desktop artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: satisplanner-desktop-${{ matrix.platform }}
+          path: desktop-dist/*
+          if-no-files-found: error
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [standalone, desktop]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          mapfile -t FILES < <(find artifacts -type f | sort)
+          gh release create "$TAG" "${FILES[@]}" \
+            --repo "${GITHUB_REPOSITORY}" \
+            --title "Satisplanner $TAG" \
+            --generate-notes

@@ -22,3 +22,10 @@ dist-ssr
 *.njsproj
 *.sln
 *.sw?
+
+# Standalone & Desktop build outputs
+release/
+standalone/dist/*
+!standalone/dist/.gitkeep
+src-tauri/target/
+src-tauri/gen/schemas/
